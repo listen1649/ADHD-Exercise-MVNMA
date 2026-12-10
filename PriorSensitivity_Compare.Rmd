@@ -1,0 +1,73 @@
+# Prior Sensitivity — comparison of Wishart vs four alternative priors
+
+运行四个M1–M4模型后，请在RStudio执行这一文件中的代码。基线Wishart数值来自你2026-11-28上传的32项研究`MVNMA_MCDA_Report(7)`。
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(officer)
+library(flextable)
+
+root <- "outputs"
+models <- c("M1_HN05_LKJ1", "M2_HN10_LKJ1", "M3_HN05_LKJ2", "M4_HN10_LKJ2")
+# 将该基线CSV复制到本Rmd同目录下，或修改这里为该文件的绝对路径。
+reference_path <- "Wishart_reference_from_Report7.csv"
+if (!file.exists(reference_path)) stop("Missing Wishart baseline CSV: ", reference_path)
+baseline <- readr::read_csv(reference_path, show_col_types = FALSE)
+
+get_model_results <- function(id) {
+  result_dir <- file.path(root, paste0("PriorSensitivity_", id),
+                          "MVNMA_MCDA_Output", "Prior_Results")
+  effect_path <- file.path(result_dir, "treatment_effects.csv")
+  audit_path <- file.path(result_dir, "data_audit.csv")
+  conv_path <- file.path(result_dir, "convergence_summary.csv")
+  if (!all(file.exists(c(effect_path, audit_path, conv_path))))
+    stop("Missing results for ", id, "; run its Rmd first: ", result_dir)
+  audit <- readr::read_csv(audit_path, show_col_types = FALSE)
+  if (!all(audit$studies == 32L & audit$total_arms == 71L) ||
+      !identical(as.integer(audit$missing_arms), c(30L, 14L, 37L)))
+    stop("Dataset audit differs in ", id)
+  effect <- readr::read_csv(effect_path, show_col_types = FALSE)
+  stopifnot(all(effect$model == id))
+  list(effects = effect, convergence = readr::read_csv(conv_path, show_col_types = FALSE))
+}
+all_runs <- lapply(models, get_model_results)
+all_effects <- bind_rows(baseline, bind_rows(lapply(all_runs, `[[`, "effects"))) |>
+  filter(treatment != "CON") |>
+  mutate(model = factor(model, levels = c("M0_Wishart", models)),
+         comparison = paste(treatment, outcome, sep = "–"))
+if (nrow(all_effects) != 12L * 5L ||
+    anyDuplicated(all_effects[c("model", "outcome", "treatment")]))
+  stop("Expected exactly 12 effects in each of 5 models")
+
+ref <- baseline |>
+  select(outcome, treatment, ref_mean = mean, ref_lower95 = lower95, ref_upper95 = upper95)
+all_effects <- all_effects |>
+  left_join(ref, by = c("outcome", "treatment")) |>
+  mutate(delta_vs_Wishart = mean - ref_mean,
+         abs_delta = abs(delta_vs_Wishart),
+         CrI_excludes_zero = (lower95 > 0) | (upper95 < 0),
+         estimate = sprintf("%.3f [%.3f, %.3f]", mean, lower95, upper95))
+output_dir <- file.path(root, "PriorSensitivity_Combined")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+readr::write_csv(all_effects, file.path(output_dir, "all_treatment_effects_with_deltas.csv"))
+wide <- all_effects |>
+  select(outcome, treatment, model, estimate) |>
+  tidyr::pivot_wider(names_from = model, values_from = estimate) |>
+  arrange(match(outcome, c("WM", "IC", "CF")), treatment)
+readr::write_csv(wide, file.path(output_dir, "Supplementary_Table_Prior_Sensitivity.csv"))
+convergence <- bind_rows(lapply(all_runs, `[[`, "convergence"))
+readr::write_csv(convergence, file.path(output_dir, "convergence_summary_all_models.csv"))
+
+report <- officer::read_docx()
+report <- officer::body_add_par(report, "Prior sensitivity: Wishart vs half-normal + LKJ", style="heading 1")
+report <- officer::body_add_par(report, "Posterior mean [95% credible interval]", style="heading 2")
+report <- flextable::body_add_flextable(report, flextable::autofit(flextable::flextable(wide)))
+report <- officer::body_add_par(report, "MCMC convergence", style="heading 2")
+report <- flextable::body_add_flextable(report, flextable::autofit(flextable::flextable(convergence)))
+print(report, target = file.path(output_dir, "Supplementary_Table_Prior_Sensitivity.docx"))
+print(wide)
+print(convergence)
+cat("\nFive-model prior comparison saved to: ", output_dir, "\n")
+```

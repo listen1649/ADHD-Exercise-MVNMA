@@ -1,0 +1,1319 @@
+MVMETA（Hedges g小样本校正 + rank-normalized split-Rhat）
+
+# 完整代码+分析 — M3_HN05_LKJ2
+
+> **Purpose:** Reviewer-requested prior sensitivity analysis. This file preserves the source arm-based Hedges-g MV-NMA likelihood and changes only the between-study covariance prior. It is not a replacement for the published Wishart primary analysis. Run with the **same META.txt dataset**. The analysis fixes within-study r = 0.5 so changes isolate the prior. The file checks for 32 studies, 71 arms and missing WM/IC/CF arms = 30/14/37. Results are isolated in a model-specific output directory.
+
+```{r}
+# ============================================================
+# END-TO-END SCRIPT (MV-NMA + MCDA + FIGURES + WORD)
+# Optimized version:
+#   1) KEEP "Outcome Config Block" (you decide which 3 outcomes run together)
+#   2) ADD "Collapse duplicate arms" (same study + same treat repeated rows)
+#   3) Preserve your original behavior as much as possible:
+#        - baseline arm order within study follows original file row order
+#        - within-study SD standardization still uses CON SD first (if exists)
+# ============================================================
+
+# ----------------------------
+# 0. Packages
+# ----------------------------
+packs <- c("rjags","coda","tidyverse","ggplot2",
+           "meta","netmeta","patchwork","reshape2","igraph","ggraph","scales","ggrepel",
+           "officer","flextable","posterior")
+for(p in packs){
+  if(!requireNamespace(p, quietly=TRUE)) install.packages(p)
+}
+library(rjags); library(coda); library(tidyverse); library(ggplot2)
+library(netmeta); library(patchwork); library(reshape2)
+library(igraph); library(ggraph); library(scales); library(ggrepel)
+library(officer); library(flextable)
+
+set.seed(2025)
+
+# Reproducibility: fixed R initial values AND fixed JAGS RNG per chain.
+# Run this setup before running any individual model block below.
+# Seeds depend on model label, r, outcome names and chain, not loop order.
+# The recorded seeds belong to NEW runs; they do not recover historical seeds.
+JAGS_MASTER_SEED <- 2025L
+jags_seed_registry <- new.env(parent = emptyenv())
+
+seed_from_label <- function(label) {
+  value <- as.double(JAGS_MASTER_SEED)
+  for (byte in as.integer(charToRaw(enc2utf8(label)))) {
+    value <- (value * 131 + byte) %% 2147483646
+  }
+  as.integer(value + 1)
+}
+
+fixed_jags_inits <- function(init_fun, model_label, r_value, n_chains,
+                             outcomes = out_names, output_dir = base_dir) {
+  stopifnot(is.function(init_fun), length(n_chains) == 1L,
+            is.finite(n_chains), n_chains >= 1, n_chains == as.integer(n_chains))
+  # Restore the caller's R RNG state after generating deterministic initial values.
+  old_kind <- RNGkind()
+  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv)
+  on.exit({
+    do.call(RNGkind, as.list(old_kind))
+    if (had_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
+      rm(".Random.seed", envir = .GlobalEnv)
+  }, add = TRUE)
+  RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+  key <- paste(model_label, paste(outcomes, collapse = ","),
+               formatC(r_value, digits = 15, format = "g", decimal.mark = "."), sep = "|")
+  rows <- vector("list", n_chains)
+  initial_values <- lapply(seq_len(n_chains), function(chain) {
+    r_seed <- seed_from_label(paste(key, chain, "R_initial_values", sep = "|"))
+    jags_seed <- seed_from_label(paste(key, chain, "JAGS_sampling", sep = "|"))
+    set.seed(r_seed)
+    x <- if ("chain" %in% names(formals(init_fun))) init_fun(chain = chain) else init_fun()
+    stopifnot(is.list(x))
+    x$.RNG.state <- NULL
+    x$.RNG.name <- "base::Mersenne-Twister"
+    x$.RNG.seed <- jags_seed
+    rows[[chain]] <<- data.frame(model_key = key, model = model_label,
+      outcomes = paste(outcomes, collapse = ","), r = r_value, chain = chain,
+      master_seed = JAGS_MASTER_SEED, R_initialization_seed = r_seed,
+      JAGS_RNG = x$.RNG.name, JAGS_seed = jags_seed,
+      stringsAsFactors = FALSE)
+    x
+  })
+  assign(key, do.call(rbind, rows), envir = jags_seed_registry)
+  seed_table <- do.call(rbind, as.list(jags_seed_registry))
+  rownames(seed_table) <- NULL
+  if (anyDuplicated(seed_table$JAGS_seed)) {
+    stop("Duplicate chain seeds detected; choose another JAGS_MASTER_SEED and rerun setup.")
+  }
+  seed_dir <- file.path(output_dir, "Reproducibility")
+  dir.create(seed_dir, recursive = TRUE, showWarnings = FALSE)
+  utils::write.csv(seed_table, file.path(seed_dir, "JAGS_seed_manifest.csv"), row.names = FALSE)
+  saveRDS(list(model_key = key, seeds = do.call(rbind, rows), inits = initial_values),
+          file.path(seed_dir, paste0("initial_values_", seed_from_label(key), ".rds")))
+  versions <- c(R = R.version.string, JAGS = as.character(rjags::jags.version()),
+    vapply(c("rjags", "coda", "meta", "netmeta"),
+      function(pkg) as.character(utils::packageVersion(pkg)), character(1)))
+  utils::write.csv(data.frame(software = names(versions), version = unname(versions)),
+                   file.path(seed_dir, "software_versions.csv"), row.names = FALSE)
+  capture.output(utils::sessionInfo(), file = file.path(seed_dir, "sessionInfo.txt"))
+  initial_values
+}
+
+
+# Avoid accidental time-limit issues in some environments
+setTimeLimit(cpu = Inf, elapsed = Inf, transient = FALSE)
+
+# ----------------------------
+# 1) User settings  (IMPORTANT)
+# ----------------------------
+file_path <- "META.txt"       # <- CHANGE input
+out_dir   <- file.path("outputs", "PriorSensitivity_M3_HN05_LKJ2") # isolated output
+
+adapt  <- 2000
+burnin <- 20000
+n.iter <- 60000
+thin   <- 5
+chains <- 3
+
+r_values <- c(0.5)  # PRIOR sensitivity: fix within-study r to avoid confounding
+r_main   <- 0.5              # main analysis r for paper figures
+
+# Prior sensitivity configuration; do not alter main Wishart report.
+PRIOR_ID <- "M3_HN05_LKJ2"
+HN_SD <- 0.5            # Half-normal SD on tau[WM,IC,CF]
+LKJ_ETA <- 2L         # 1: uniform over correlation matrices; 2: shrinks to zero
+
+# SMALL-SAMPLE CORRECTION (Hedges' g, arm-based approximation)
+# TRUE: study-outcome J(df) applies to all arms in the same study;
+# additional g^2/(2*df) approximates uncertainty of estimating pooled SD.
+# In multi-arm trials, cross-arm covariance from the shared estimated SD is
+# not fully modelled; see explanation accompanying this file.
+use_hedges_small_sample <- TRUE
+use_hedges_sd_variance  <- TRUE
+
+make_figures     <- TRUE     # set FALSE to skip all figures
+make_word_report <- TRUE     # set FALSE to skip Word report
+run_inconsistency_checks <- TRUE  # netmeta-based (can be slow)
+
+# ============================================================
+# 2) OUTCOME CONFIG BLOCK (ONLY EDIT HERE)
+#    You decide which 3 outcomes run together
+# ============================================================
+out_names <- c("WM", "IC", "CF")#("Bal","QoL","Fat")  #("WM", "IC", "CF")        # <- CHANGE to your 3 outcomes
+higher_is_better <- c(TRUE, TRUE,TRUE)  # FALSE,   # <- for ranking/MCDA later
+stopifnot(length(out_names) == 3)
+K <- length(out_names)
+stopifnot(K == 3L) # exact K=3 LKJ vine construction
+# ============================================================
+# USER INPUT: reference (control) treatment
+# ============================================================
+refTrtName_input <- "CON"#"CONTROL"   # <--- 你在这里手动填对照组/参照组，如 "T1"
+
+# Derived columns (DO NOT EDIT)
+out_mean_cols <- paste0("mean_", out_names)
+out_sd_cols   <- paste0("sd_",   out_names)
+out_n_cols    <- paste0("n_",    out_names)
+
+expected_cols <- c("study","treat", as.vector(rbind(out_mean_cols, out_sd_cols, out_n_cols)))
+
+# ----------------------------
+# 3) MCDA: FIXED weight schemes
+# ----------------------------
+weight_schemes <- list(
+  equal     = c(1, 1, 1),        # MAIN: equal weighting
+  lower_CF  = c(0.4, 0.4, 0.2), # sensitivity: lower CF weighting
+  higher_CF = c(0.3, 0.3, 0.4)  # sensitivity: higher CF weighting
+)
+weight_schemes <- lapply(weight_schemes, function(w) w/sum(w))
+
+# ----------------------------
+# 4) MCDA: UNCERTAIN weights (Dirichlet / SMAA)
+# ----------------------------
+conc <- 10
+equal_w <- weight_schemes$equal
+alpha_dirichlet <- equal_w * conc
+rdirichlet1 <- function(alpha){
+  x <- rgamma(length(alpha), shape=alpha, rate=1)
+  x / sum(x)
+}
+
+# ----------------------------
+# 5) OUTPUT folders
+# ----------------------------
+base_dir <- file.path(out_dir, "MVNMA_MCDA_Output")
+fig_dir  <- file.path(base_dir, "figures")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+report_path <- file.path(base_dir, "MVNMA_MCDA_Report.docx")
+
+cat("Base output folder:\n", base_dir, "\n")
+cat("Figures will be saved to:\n", fig_dir, "\n")
+cat("Word report will be saved to:\n", report_path, "\n\n")
+
+# ----------------------------
+# 6) Read & clean data
+# ----------------------------
+raw <- read.table(file_path, header=TRUE, sep="\t",
+                  stringsAsFactors=FALSE, check.names=FALSE,
+                  na.strings=c("", "NA", " "))
+
+colnames(raw) <- trimws(colnames(raw))
+
+# ---- check columns
+miss_cols <- setdiff(expected_cols, colnames(raw))
+if(length(miss_cols) > 0){
+  stop("数据缺少以下列：", paste(miss_cols, collapse=", "))
+}
+
+# ---- keep original row order id
+raw <- raw %>% mutate(.row_id = seq_len(n()))
+
+# ============================================================
+# 6.1) TREATMENT CONFIG (AUTO + MANUAL REFERENCE)
+# ============================================================
+raw$treat <- toupper(trimws(as.character(raw$treat)))
+raw$study <- trimws(as.character(raw$study))
+
+treat_levels <- unique(raw$treat)
+
+is_T_code <- all(grepl("^T\\d+$", treat_levels))
+if(is_T_code){
+  treat_levels <- treat_levels[order(as.integer(sub("^T","",treat_levels)))]
+} else {
+  treat_levels <- sort(treat_levels)
+}
+
+# ---- manual reference
+refTrtName <- toupper(trimws(refTrtName_input))
+if(!refTrtName %in% treat_levels){
+  stop("你指定的参照组 refTrtName_input=", refTrtName_input,
+       " 不在 treat 中。检测到：", paste(treat_levels, collapse=", "))
+}
+
+# ---- optional: keep only T1-T8 (uncomment if needed)
+# keep <- paste0("T", 1:8)
+# treat_levels <- intersect(treat_levels, keep)
+# raw <- raw %>% filter(treat %in% treat_levels)
+# if(!refTrtName %in% treat_levels) stop("参照组不在保留集合里，请调整。")
+
+# put reference first (recommended)
+treat_levels <- c(refTrtName, setdiff(treat_levels, refTrtName))
+
+trt_names <- treat_levels
+Ntreat <- length(trt_names)
+trtmap <- setNames(seq_along(trt_names), trt_names)
+refTrtIdx <- trtmap[[refTrtName]]
+
+cat("Treatments detected (ordered):\n")
+print(trt_names)
+cat("Reference treatment (manual):", refTrtName, "\n\n")
+
+# ============================================================
+# 7) Collapse duplicate arms (same study + same treat repeated rows)
+# ============================================================
+collapse_dup_arms <- function(dat, mean_cols, sd_cols, n_cols){
+
+  stopifnot(length(mean_cols) == length(sd_cols),
+            length(sd_cols) == length(n_cols))
+  Kloc <- length(mean_cols)
+
+  dat %>%
+    group_by(study, treat) %>%
+    group_modify(function(df, key){
+
+      out <- tibble(.arm_order = min(df$.row_id, na.rm = TRUE))
+
+      for(k in seq_len(Kloc)){
+        mcol <- mean_cols[k]
+        scol <- sd_cols[k]
+        ncol <- n_cols[k]
+
+        mv <- df[[mcol]]; sv <- df[[scol]]; nv <- df[[ncol]]
+
+        n_sum <- if(all(is.na(nv))) NA_real_ else sum(nv, na.rm=TRUE)
+
+        okm <- which(!is.na(mv) & !is.na(nv) & nv > 0)
+        mean_out <- if(length(okm)==0) NA_real_ else sum(nv[okm]*mv[okm]) / sum(nv[okm])
+
+        oks <- which(!is.na(mv) & !is.na(sv) & !is.na(nv) & nv > 1)
+        sd_out <- if(length(oks)==0){
+          NA_real_
+        } else if(length(oks)==1){
+          sv[oks]
+        } else {
+          Ntot  <- sum(nv[oks])
+          m_tot <- sum(nv[oks]*mv[oks]) / Ntot
+          ss_within  <- sum((nv[oks]-1) * (sv[oks]^2))
+          ss_between <- sum(nv[oks] * (mv[oks] - m_tot)^2)
+          sqrt((ss_within + ss_between) / (Ntot - 1))
+        }
+
+        out[[ncol]] <- n_sum
+        out[[mcol]] <- mean_out
+        out[[scol]] <- sd_out
+      }
+      out
+    }) %>%
+    ungroup()
+}
+
+dup_report <- raw %>%
+  count(study, treat, name="n_rows") %>%
+  filter(n_rows > 1)
+
+if(nrow(dup_report) > 0){
+  cat("Duplicate arms detected (study+treat) pairs:", nrow(dup_report), "\n")
+  print(dup_report)
+} else {
+  cat("No duplicate arms detected.\n")
+}
+# ============================================================
+# 6.2) NUMERIC CLEANING (MUST DO before collapsing duplicates)
+#   - fix Unicode minus: − (U+2212), – (en dash), — (em dash)
+#   - remove commas / NBSP
+#   - coerce to numeric
+# ============================================================
+num_cols <- c(out_mean_cols, out_sd_cols, out_n_cols)
+
+clean_num <- function(x){
+  x <- trimws(as.character(x))
+  x <- gsub("[\u2212\u2013\u2014]", "-", x)  # − – —
+  x <- gsub("[,，]", "", x)                  # commas
+  x <- gsub("\u00A0", "", x)                 # NBSP
+  x[x == ""] <- NA
+  suppressWarnings(as.numeric(x))
+}
+
+raw <- raw %>%
+  mutate(across(all_of(num_cols), clean_num))
+
+# （可选）快速检查是否还有非数值残留
+bad_cols <- num_cols[!sapply(raw[num_cols], is.numeric)]
+if(length(bad_cols) > 0){
+  stop("这些列仍不是 numeric（请检查原始数据是否含文字/单位）：",
+       paste(bad_cols, collapse=", "))
+}
+
+# Never silently square a negative SD: this is a data-extraction error.
+sd_matrix <- as.matrix(raw[, out_sd_cols, drop = FALSE])
+neg_sd_rows <- which(rowSums(is.finite(sd_matrix) & sd_matrix < 0) > 0)
+if (length(neg_sd_rows)) {
+  stop("原始数据存在负SD，请核对论文并修正，不允许自动取绝对值。问题行：\n",
+       paste(paste0(raw$study[neg_sd_rows], " [", raw$treat[neg_sd_rows], "]"),
+             collapse = "; "))
+}
+
+raw <- collapse_dup_arms(raw, out_mean_cols, out_sd_cols, out_n_cols)
+cat("Duplicate arms collapsed.\n")
+
+# ============================================================
+# 8) Put reference arm first within each study (baseline arm)
+#     - if CON exists, still prefer CON for SD standardization (optional)
+# ============================================================
+sd_ref_treat <- refTrtName
+
+raw2 <- raw %>%
+  group_by(study) %>%
+  arrange(desc(treat == refTrtName), .arm_order, .by_group = TRUE) %>%
+  mutate(.arm_in_study = row_number()) %>%
+  ungroup()
+
+# ============================================================
+# 9) Study-outcome pooled-SD standardization + Hedges' J correction
+# ============================================================
+# Keep original unstandardised arm values for frequentist Hedges' g
+# diagnostics (meta::pairwise(sm="SMD")). The joint Bayesian arm-based
+# model below remains an APPROXIMATION to a full multivariate Hedges-g
+# contrast-likelihood; it does not claim an exact cross-arm SMD covariance.
+raw2_prestd <- raw2
+
+hedges_J_exact <- function(df_resid) {
+  if (!is.finite(df_resid) || df_resid <= 1) return(NA_real_)
+  exp(lgamma(df_resid / 2) - 0.5 * log(df_resid / 2) -
+        lgamma((df_resid - 1) / 2))
+}
+
+# J is constant across the arms of a study/outcome, so multi-arm contrasts
+# retain their algebraic consistency after bias correction.
+raw2 <- raw2 %>%
+  group_by(study) %>%
+  group_modify(function(df, key) {
+    for (k in seq_len(K)) {
+      mcol <- out_mean_cols[k]
+      scol <- out_sd_cols[k]
+      ncol <- out_n_cols[k]
+      sds <- as.numeric(df[[scol]])
+      ns  <- as.numeric(df[[ncol]])
+      ms  <- as.numeric(df[[mcol]])
+      ok <- which(is.finite(ms) & is.finite(sds) & is.finite(ns) &
+                  sds >= 0 & ns > 1)
+      if (length(ok) == 0L) {
+        df[[paste0(".hedges_df_", out_names[k])]] <- NA_real_
+        df[[paste0(".hedges_J_", out_names[k])]] <- 1
+        next
+      }
+      df_resid <- sum(ns[ok] - 1)
+      sd_pool <- sqrt(sum((ns[ok] - 1) * sds[ok]^2) / df_resid)
+      if (!is.finite(sd_pool) || sd_pool <= 0)
+        stop("Invalid pooled SD in study=", key$study,
+             " outcome=", out_names[k])
+      # No contrast with a single observed arm, hence J=1 for that outcome.
+      J <- if (isTRUE(use_hedges_small_sample) && length(ok) >= 2L)
+             hedges_J_exact(df_resid) else 1
+      if (!is.finite(J) || J <= 0 || J > 1)
+        stop("Invalid Hedges J in study=", key$study,
+             " outcome=", out_names[k])
+      df[[mcol]] <- (ms / sd_pool) * J
+      df[[scol]] <- (sds / sd_pool) * J
+      df[[paste0(".hedges_df_", out_names[k])]] <-
+        if (length(ok) >= 2L) df_resid else NA_real_
+      df[[paste0(".hedges_J_", out_names[k])]] <- J
+    }
+    df
+  }) %>%
+  ungroup()
+
+# This audit is important: for two arms, df = n1+n2-2;
+# for three or more arms, df = sum_j(n_j-1) for arms with that outcome.
+hedges_audit_df <- raw2 %>%
+  select(study, treat, starts_with(".hedges_df_"), starts_with(".hedges_J_"))
+readr::write_csv(hedges_audit_df,
+                 file.path(base_dir, "Hedges_small_sample_J_audit.csv"))
+
+# Approximate extra SMD sampling variance from estimation of pooled SD.
+# Apply ONLY to a non-baseline arm contrast (g_a - g_baseline) and avoid
+# changing the reference-arm variance twice. The shared-SD cross-contrast
+# covariance in multi-arm trials is still approximated.
+add_hedges_sampling_variance <- function(var_vec, df, a) {
+  if (!isTRUE(use_hedges_small_sample) ||
+      !isTRUE(use_hedges_sd_variance) || a <= 1L) return(var_vec)
+  for (k in seq_len(K)) {
+    mcol <- out_mean_cols[k]
+    ncol <- out_n_cols[k]
+    dfcol <- paste0(".hedges_df_", out_names[k])
+    if (!(dfcol %in% names(df))) next
+    df_k <- as.numeric(df[[dfcol]][a])
+    ma <- as.numeric(df[[mcol]][a])
+    m0 <- as.numeric(df[[mcol]][1L])
+    na <- as.numeric(df[[ncol]][a])
+    n0 <- as.numeric(df[[ncol]][1L])
+    if (all(is.finite(c(df_k, ma, m0, na, n0))) &&
+        df_k > 1 && na > 1 && n0 > 1 && is.finite(var_vec[k])) {
+      g_a0 <- ma - m0
+      var_vec[k] <- var_vec[k] + (g_a0 * g_a0) / (2 * df_k)
+    }
+  }
+  var_vec
+}
+
+cat("Within-study SD standardization + Hedges J correction:",
+    use_hedges_small_sample, "\n")
+cat("Approximate g^2/(2df) sampling variance term:",
+    use_hedges_sd_variance, "\n")
+
+
+# ============================================================
+# 10) JAGS indexing structures (DO NOT re-derive treatments again)
+# ============================================================
+studies <- unique(raw2$study)
+Nstudy  <- length(studies)
+
+arms_by_study <- raw2 %>% group_by(study) %>% summarise(narm=n(), .groups="drop")
+maxA <- max(arms_by_study$narm)
+
+cat("Reference treatment used (for d anchoring):", refTrtName, "\n")
+safe_solve <- function(M){
+  eps <- 1e-8
+  for(rep in 1:6){
+    out <- try(solve(M), silent=TRUE)
+    if(!inherits(out,"try-error")) return(out)
+    M <- M + diag(eps, nrow(M))
+    eps <- eps * 10
+  }
+  stop("Cannot invert within-study covariance.")
+}
+
+# ----------------------------
+# 11) JAGS model (arm-based MV-NMA, K outcomes)
+# ----------------------------
+jags_model <- "
+model{
+
+  for (k in 1:K){ zero[k] <- 0 }
+
+  for (t in 1:Ntreat){
+    for (k in 1:K){
+      d_raw[t,k] ~ dnorm(0, 1.0E-4)
+      d[t,k] <- d_raw[t,k] - d_raw[refTrt,k]
+    }
+  }
+
+  for (i in 1:Nstudy){
+    for (k in 1:K){
+      mu[i,k] ~ dnorm(0, 1.0E-4)
+    }
+  }
+
+  # ---------- PRIOR-SENSITIVITY ONLY: independent SD + LKJ(eta) ----------
+  # K must be exactly 3 (WM, IC, CF).
+  # The beta partial-correlation construction is an EXACT LKJ(eta)
+  # joint prior on the positive-definite 3x3 correlation matrix Omega.
+  for (k in 1:K){
+    tau[k] ~ dnorm(0, 1 / pow(hn_sd[k], 2)) T(0,)
+  }
+
+  beta12 ~ dbeta(eta_lkj + 0.5, eta_lkj + 0.5)
+  beta13 ~ dbeta(eta_lkj + 0.5, eta_lkj + 0.5)
+  beta23c ~ dbeta(eta_lkj, eta_lkj)
+
+  rho12 <- 2 * beta12 - 1
+  rho13 <- 2 * beta13 - 1
+  rho23c <- 2 * beta23c - 1
+  rho23 <- rho12 * rho13 + rho23c *
+           sqrt((1 - pow(rho12, 2)) * (1 - pow(rho13, 2)))
+
+  for (k in 1:K){ Omega[k,k] <- 1 }
+  Omega[1,2] <- rho12
+  Omega[2,1] <- rho12
+  Omega[1,3] <- rho13
+  Omega[3,1] <- rho13
+  Omega[2,3] <- rho23
+  Omega[3,2] <- rho23
+
+  for (k in 1:K){
+    for (j in 1:K){
+      Sigma_prior[k,j] <- tau[k] * Omega[k,j] * tau[j]
+    }
+  }
+  Prec[1:K,1:K] <- inverse(Sigma_prior[1:K,1:K])
+
+  for (i in 1:Nstudy){
+
+    for (k in 1:K){
+      delta[i,1,k] <- 0
+      w[i,1,k] <- 0
+      sw[i,1,k] <- 0
+    }
+
+    for (a in 2:na[i]){
+
+      scale[i,a] <- 2*(a-1)/a
+      u_raw[i,a,1:K] ~ dmnorm(zero[1:K], Prec)
+
+      for (k in 1:K){
+        sw[i,a,k] <- sum(w[i,1:(a-1),k])/(a-1)
+        basic[i,a,k] <- d[treat[i,a],k] - d[treat[i,1],k]
+        u[i,a,k] <- u_raw[i,a,k] / sqrt(scale[i,a])
+        delta[i,a,k] <- basic[i,a,k] + sw[i,a,k] + u[i,a,k]
+        w[i,a,k] <- delta[i,a,k] - basic[i,a,k]
+      }
+    }
+
+    for (a in 1:na[i]){
+      for (k in 1:K){
+        mu_y[i,a,k] <- mu[i,k] + delta[i,a,k]
+      }
+
+      z[i,a,1:K] ~ dmnorm(mu_y[i,a,1:K], WPrec[i,a,1:K,1:K])
+
+      for (k in 1:K){
+        y[i,a,k] ~ dnorm(z[i,a,k], prec_tight[i,a,k])
+      }
+    }
+  }
+}
+"
+
+inits <- function(){
+  d_raw_init <- matrix(rnorm(Ntreat*K,0,0.1), nrow=Ntreat, ncol=K)
+  list(d_raw=d_raw_init,
+       mu=matrix(0,nrow=Nstudy,ncol=K),
+       tau=rep(0.4, K),
+       beta12=0.5, beta13=0.5, beta23c=0.5)
+}
+
+# Fail-fast preflight: same 32-study / 71-arm dataset across all priors.
+# Outcome values are unchanged; missingness here refers to means.
+expected_missing <- c(30L, 14L, 37L)
+actual_missing <- vapply(out_mean_cols,
+  function(nm) as.integer(sum(is.na(raw2[[nm]]))), integer(1))
+if (Nstudy != 32L || nrow(raw2) != 71L ||
+    !identical(unname(actual_missing), expected_missing)) {
+  stop("Input does not match the fixed 32-study/71-arm baseline. ",
+       "Studies=", Nstudy, ", arms=", nrow(raw2), ", missing(WM/IC/CF)=",
+       paste(actual_missing, collapse=","), ". Do not mix exclusions across priors.")
+}
+cat("Prior-model dataset audit passed: 32 studies, 71 arms; missing=30/14/37\n")
+
+# containers
+d_post_list      <- list()
+Sigma_post_list  <- list()
+mcda_list        <- list()
+mcmc_diag_list   <- list()
+dic_list         <- list()
+
+# ----------------------------
+# 12) Sensitivity loop over r
+# ----------------------------
+for(r_now in r_values){
+
+  cat("\n=============================\n")
+  cat("Running MV-NMA with within-study r =", r_now, "\n")
+  cat("=============================\n")
+
+  y <- array(NA_real_, dim=c(Nstudy, maxA, K))
+  treat_mat <- matrix(NA_integer_, nrow=Nstudy, ncol=maxA)
+  na <- integer(Nstudy)
+
+  WPrec <- array(0, dim=c(Nstudy, maxA, K, K))
+  prec_tight <- array(1e6, dim=c(Nstudy, maxA, K))
+
+  for(i in seq_along(studies)){
+    st <- studies[i]
+    df <- raw2 %>% filter(study == st)
+    na[i] <- nrow(df)
+
+    for(a in 1:na[i]){
+      treat_mat[i,a] <- trtmap[[ df$treat[a] ]]
+
+      m_vec  <- as.numeric(df[a, out_mean_cols])
+      sd_vec <- as.numeric(df[a, out_sd_cols])
+      n_vec  <- as.numeric(df[a, out_n_cols])
+
+      y[i,a,] <- m_vec
+
+      var_vec <- rep(1e6, K)
+      obs_idx <- which(!is.na(m_vec) & !is.na(sd_vec) & !is.na(n_vec) & n_vec > 0)
+      if(length(obs_idx) > 0){
+        var_vec[obs_idx] <- (sd_vec[obs_idx]^2) / n_vec[obs_idx]
+      }
+      var_vec <- add_hedges_sampling_variance(var_vec, df, a)
+
+      WVar <- diag(var_vec)
+      if(length(obs_idx) >= 2){
+        for(p in 1:(length(obs_idx)-1)){
+          for(q in (p+1):length(obs_idx)){
+            k1 <- obs_idx[p]; k2 <- obs_idx[q]
+            cov12 <- r_now * sqrt(var_vec[k1]*var_vec[k2])
+            WVar[k1,k2] <- cov12
+            WVar[k2,k1] <- cov12
+          }
+        }
+      }
+
+      WPrec[i,a,,] <- safe_solve(WVar)
+    }
+  }
+
+  jags_data <- list(
+    Nstudy=Nstudy, na=na, Ntreat=Ntreat, K=K,
+    treat=treat_mat, y=y, refTrt=refTrtIdx,
+    WPrec=WPrec, prec_tight=prec_tight,
+    hn_sd=rep(HN_SD, K), eta_lkj=LKJ_ETA
+  )
+
+  cat("Compiling JAGS model...\n")
+  jm <- jags.model(textConnection(jags_model),
+                   data=jags_data,
+                   inits=fixed_jags_inits(inits, "main_sensitivity", r_now, chains),
+                   n.chains=chains, n.adapt=adapt)
+
+  cat("Burn-in...\n")
+  update(jm, burnin)
+
+  params <- c("d","Prec","tau","Omega")
+  mcmc_draws <- coda.samples(jm, variable.names=params, n.iter=n.iter, thin=thin)
+
+  # DIC
+  dic_samp <- dic.samples(jm, n.iter = 10000, thin = thin, type = "pD")
+  dic_sum  <- summary(dic_samp)
+
+  get_dic_stat <- function(x, key){
+    if(is.list(x) && !is.null(x$statistics)){
+      return(as.numeric(x$statistics[key]))
+    }
+    if(is.numeric(x) && !is.null(names(x))){
+      return(as.numeric(x[key]))
+    }
+    if(is.matrix(x) || is.data.frame(x)){
+      if(key %in% rownames(x)) return(as.numeric(x[key, 1]))
+      if(key %in% colnames(x)) return(as.numeric(x[1, key]))
+    }
+    NA_real_
+  }
+
+  Dbar_now <- get_dic_stat(dic_sum, "Dbar")
+  pD_now   <- get_dic_stat(dic_sum, "pD")
+  if(is.na(pD_now)) pD_now <- get_dic_stat(dic_sum, "pV")
+  DIC_now  <- get_dic_stat(dic_sum, "DIC")
+
+  dic_df <- tibble(
+    r_assumed = r_now,
+    Dbar = Dbar_now,
+    pD   = pD_now,
+    DIC  = DIC_now
+  )
+  dic_list[[as.character(r_now)]] <- dic_df
+
+  # MCMC diagnostics only for r_main
+  if(abs(r_now - r_main) < 1e-12){
+    gel <- coda::gelman.diag(mcmc_draws, multivariate = FALSE)
+    ess <- coda::effectiveSize(mcmc_draws)
+
+    # IMPORTANT: Retain the individual JAGS chains. Do NOT calculate R-hat
+    # from mcmc_mat (the subsequent rbind() pools chains and loses chain labels).
+    # posterior::rhat is the maximum of rank-normalized split-Rhat and
+    # rank-normalized folded-split-Rhat (Vehtari et al., 2021).
+    rank_draws <- posterior::as_draws_array(mcmc_draws)
+    rank_diag <- posterior::summarise_draws(
+      rank_draws,
+      Rhat_rank_split = posterior::rhat,
+      ESS_bulk = posterior::ess_bulk,
+      ESS_tail = posterior::ess_tail
+    )
+    mcmc_diag_list[["r_main"]] <- list(
+      gelman = gel$psrf, ess = ess, rank_diag = rank_diag
+    )
+  }
+
+  # turn draws into one matrix
+  mcmc_mat <- do.call(rbind, lapply(mcmc_draws, as.matrix))
+  iterN <- nrow(mcmc_mat)
+
+  # extract d posterior
+  d_post <- array(NA_real_, dim=c(iterN, Ntreat, K))
+  for(t in 1:Ntreat){
+    for(k in 1:K){
+      nm <- paste0("d[",t,",",k,"]")
+      d_post[,t,k] <- mcmc_mat[,nm]
+    }
+  }
+
+  # extract Prec posterior and invert -> Sigma
+  Prec_post <- array(NA_real_, dim=c(iterN, K, K))
+  for(k in 1:K){
+    for(j in 1:K){
+      nm <- paste0("Prec[",k,",",j,"]")
+      Prec_post[,k,j] <- mcmc_mat[,nm]
+    }
+  }
+
+  Sigma_post <- array(NA_real_, dim=c(iterN, K, K))
+  for(it in 1:iterN) Sigma_post[it,,] <- solve(Prec_post[it,,])
+
+  # store
+  d_post_list[[as.character(r_now)]] <- d_post
+  Sigma_post_list[[as.character(r_now)]] <- Sigma_post
+
+  # ----------------------------
+  # 13) MCDA SUMMARY (fixed + uncertain weights)
+  # ----------------------------
+  d_post_for_util <- d_post
+  for(k in 1:K){
+    if(!higher_is_better[k]){
+      d_post_for_util[,,k] <- -d_post_for_util[,,k]
+    }
+  }
+
+  mcda_by_w <- list()
+
+  # fixed schemes
+  for(ws_name in names(weight_schemes)){
+    w_now <- weight_schemes[[ws_name]]
+
+    utility_post <- matrix(NA_real_, nrow=iterN, ncol=Ntreat)
+    for(t in 1:Ntreat){
+      utility_post[,t] <- d_post_for_util[,t,] %*% w_now
+    }
+
+    ranks_overall <- t(apply(-utility_post, 1, rank, ties.method="random"))
+
+    mcda_df <- tibble(
+      treatment = trt_names,
+      utility_mean = colMeans(utility_post),
+      utility_l95  = apply(utility_post, 2, quantile, 0.025),
+      utility_u95  = apply(utility_post, 2, quantile, 0.975),
+      utility_sd   = apply(utility_post, 2, sd),
+      mean_rank_overall = colMeans(ranks_overall),
+      P_best = colMeans(ranks_overall == 1),
+      P_top3 = colMeans(ranks_overall <= min(3, Ntreat)),
+      weight_scheme = ws_name,
+      w1=w_now[1], w2=w_now[2], w3=w_now[3],
+      r_assumed = r_now
+    )
+    mcda_by_w[[ws_name]] <- mcda_df
+  }
+
+  # uncertain Dirichlet weights
+  utility_post_unc <- matrix(NA_real_, nrow=iterN, ncol=Ntreat)
+  for(it in 1:iterN){
+    w_it <- rdirichlet1(alpha_dirichlet)
+    for(t in 1:Ntreat){
+      utility_post_unc[it,t] <- sum(d_post_for_util[it,t,] * w_it)
+    }
+  }
+  ranks_unc <- t(apply(-utility_post_unc, 1, rank, ties.method="random"))
+
+  mcda_unc_df <- tibble(
+    treatment = trt_names,
+    utility_mean = colMeans(utility_post_unc),
+    utility_l95  = apply(utility_post_unc, 2, quantile, 0.025),
+    utility_u95  = apply(utility_post_unc, 2, quantile, 0.975),
+    utility_sd   = apply(utility_post_unc, 2, sd),
+    mean_rank_overall = colMeans(ranks_unc),
+    P_best = colMeans(ranks_unc == 1),
+    P_top3 = colMeans(ranks_unc <= min(3, Ntreat)),
+    weight_scheme = "uncertain",
+    w1=NA_real_, w2=NA_real_, w3=NA_real_,
+    r_assumed = r_now,
+    dirichlet_conc = conc
+  )
+  mcda_by_w[["uncertain"]] <- mcda_unc_df
+
+  mcda_list[[as.character(r_now)]] <- mcda_by_w
+
+  cat("Stored posterior + MCDA for r=", r_now, "\n")
+}
+
+cat("\nAll r runs finished.\n")
+
+dic_all_df  <- bind_rows(dic_list)
+dic_main_df <- dic_all_df %>% filter(abs(r_assumed - r_main) < 1e-12)
+
+# ----------------------------
+# 14) MAIN RESULTS objects
+# ----------------------------
+if(!as.character(r_main) %in% names(d_post_list)){
+  r_main <- as.numeric(names(d_post_list)[1])
+  message("r_main not found; using r_main = ", r_main)
+}
+d_post_main <- d_post_list[[as.character(r_main)]]
+mcda_main   <- mcda_list[[as.character(r_main)]]
+mcda_main_equal    <- mcda_main[["equal"]]
+mcda_main_uncertain <- mcda_main[["uncertain"]]
+Sigma_post_main <- Sigma_post_list[[as.character(r_main)]]
+
+d_mean_main  <- apply(d_post_main, c(2,3), mean)
+d_lower_main <- apply(d_post_main, c(2,3), quantile, 0.025)
+d_upper_main <- apply(d_post_main, c(2,3), quantile, 0.975)
+
+# tau
+tau_post_main <- matrix(NA_real_, nrow=dim(Sigma_post_main)[1], ncol=K)
+for(k in 1:K) tau_post_main[,k] <- sqrt(Sigma_post_main[,k,k])
+
+tau_df <- tibble(
+  outcome = out_names,
+  tau_mean  = apply(tau_post_main, 2, mean),
+  tau_l95   = apply(tau_post_main, 2, quantile, 0.025),
+  tau_u95   = apply(tau_post_main, 2, quantile, 0.975)
+)
+
+# Corr posterior mean
+Sigma_mean <- apply(Sigma_post_main, c(2,3), mean)
+sds <- sqrt(diag(Sigma_mean))
+Corr_mean <- matrix(NA_real_, K, K)
+for(i in 1:K){
+  for(j in 1:K){
+    Corr_mean[i,j] <- Sigma_mean[i,j] / (sds[i]*sds[j])
+  }
+}
+dimnames(Corr_mean) <- list(out_names, out_names)
+Corr_mean_df <- as.data.frame(Corr_mean) %>%
+  tibble::rownames_to_column("outcome_row")
+
+# ----------------------------
+# 15) Pairwise contrasts (posterior) for report
+# ----------------------------
+pairwise_contrasts_main <- list()
+for(k in 1:K){
+  for(a in 1:Ntreat){
+    for(b in 1:Ntreat){
+      if(a == b) next
+      v <- d_post_main[,a,k] - d_post_main[,b,k]
+      pairwise_contrasts_main[[length(pairwise_contrasts_main)+1]] <- tibble(
+        outcome = out_names[k],
+        treatA  = trt_names[a],
+        treatB  = trt_names[b],
+        mean    = mean(v),
+        lower95 = quantile(v, 0.025),
+        upper95 = quantile(v, 0.975)
+      )
+    }
+  }
+}
+pairwise_contrasts_main_df <- bind_rows(pairwise_contrasts_main) %>%
+  arrange(outcome, treatA, treatB)
+
+# ----------------------------
+# 16) Missingness summary per outcome
+# ----------------------------
+missing_summary <- function(dat, mean_col){
+  total_arms <- nrow(dat)
+  miss_arms  <- sum(is.na(dat[[mean_col]]))
+  perc_arms  <- miss_arms / total_arms * 100
+
+  study_miss <- dat %>%
+    group_by(study) %>%
+    summarise(all_missing = all(is.na(.data[[mean_col]])), .groups="drop")
+  miss_studies <- sum(study_miss$all_missing)
+  perc_studies <- miss_studies / n_distinct(dat$study) * 100
+
+  c(total_arms, miss_arms, perc_arms, miss_studies, perc_studies)
+}
+
+miss_mat <- sapply(out_mean_cols, function(col) missing_summary(raw2, col))
+missing_df <- tibble(
+  outcome = out_names,
+  total_arms    = miss_mat[1,],
+  missing_arms  = miss_mat[2,],
+  missing_arms_pct  = round(miss_mat[3,], 1),
+  missing_studies   = miss_mat[4,],
+  missing_studies_pct = round(miss_mat[5,], 1)
+)
+
+# ----------------------------
+# 17) Outcome-specific supplementary inconsistency diagnostics
+# ----------------------------
+# Use UNSTANDARDIZED arm means and SD, with Hedges-g bias correction
+# computed by meta::pairwise(sm="SMD") + explicit Hedges J conversion.
+# Do not use raw2 here: it is already Hedges-J transformed for the Bayesian
+# main analysis, which would risk double correction.
+# These frequentist diagnostics do not directly test the joint Bayesian model.
+# Global: random-effects design-by-treatment interaction test.
+# Local: direct minus indirect estimates, NOT the network effect p-value.
+
+global_incon_df <- tibble::tibble()
+split_incon_df <- tibble::tibble()
+incon_audit_df <- tibble::tibble()
+global_decomp_df <- tibble::tibble()
+incon_objects <- list()
+
+if (isTRUE(run_inconsistency_checks)) {
+  if (!requireNamespace("meta", quietly = TRUE)) {
+    stop("Please install the meta package: install.packages('meta')")
+  }
+  stopifnot(length(out_names) == K, length(out_mean_cols) == K,
+            length(out_sd_cols) == K, length(out_n_cols) == K)
+
+  # Do not silently sum duplicate rows after standardization: the upstream
+  # pooling step must have resolved genuinely independent arms first.
+  if (anyDuplicated(raw2[c("study", "treat")])) {
+    stop("Duplicate study-treatment rows remain in raw2; check upstream arm pooling.")
+  }
+
+  p_column <- function(tab) {
+    hit <- intersect(c("pval", "p.val", "p", "p.value"), names(tab))
+    if (!length(hit)) stop("Unrecognized p-value column: ", paste(names(tab), collapse = ", "))
+    hit[[1L]]
+  }
+  global_failure <- function(outcome, message) {
+    tibble::tibble(outcome = outcome, model = "Random effects",
+      Q_between_designs = NA_real_, df_between_designs = NA_real_,
+      p_global_inconsistency = NA_real_, status = message)
+  }
+  local_failure <- function(outcome, message) {
+    tibble::tibble(outcome = outcome, comparison = NA_character_,
+      difference_direct_indirect = NA_real_, se_difference = NA_real_,
+      lower = NA_real_, upper = NA_real_, z = NA_real_,
+      pval = NA_real_, status = message)
+  }
+  global_results <- split_results <- audit_results <- decomp_results <- list()
+
+  for (k in seq_len(K)) {
+    outcome_k <- out_names[k]
+    message("Inconsistency diagnostics: ", outcome_k)
+    # One common validity mask for the mean, SD and sample size.
+    dat0 <- raw2_prestd %>%
+      transmute(study = as.character(study), treat = as.character(treat),
+        mean = .data[[out_mean_cols[k]]], sd = .data[[out_sd_cols[k]]],
+        n = .data[[out_n_cols[k]]])
+    dat_valid <- dat0 %>%
+      filter(!is.na(study), nzchar(study), !is.na(treat), nzchar(treat),
+             is.finite(mean), is.finite(sd), sd >= 0, is.finite(n), n > 1)
+    dat_k <- dat_valid %>%
+      group_by(study) %>% filter(n_distinct(treat) >= 2L) %>% ungroup()
+    audit_results[[k]] <- tibble::tibble(
+      outcome = outcome_k, input_arms = nrow(dat0),
+      invalid_arms = nrow(dat0) - nrow(dat_valid),
+      arms_removed_single_treatment_studies = nrow(dat_valid) - nrow(dat_k),
+      retained_arms = nrow(dat_k), retained_studies = n_distinct(dat_k$study),
+      retained_treatments = n_distinct(dat_k$treat))
+    incon_objects[[outcome_k]] <- list(data = dat_k)
+
+    fit <- tryCatch({
+      if (nrow(dat_k) == 0L) stop("No study retains two valid treatment arms")
+      # An arbitrary retained reference only anchors estimates when the main
+      # reference is absent; it does not change the inconsistency tests.
+      ref_k <- if (refTrtName %in% dat_k$treat) refTrtName else sort(unique(dat_k$treat))[1L]
+      # meta::pairwise() internally uses Cohen's d when sm="SMD",
+      # even though meta::metacont() defaults to Hedges' g.
+      # Explicitly convert pairwise Cohen d to study-outcome Hedges g.
+      pw <- meta::pairwise(treat = treat, mean = mean, sd = sd, n = n,
+                           studlab = study, data = dat_k, sm = "SMD")
+      J_col <- paste0(".hedges_J_", outcome_k)
+      df_col <- paste0(".hedges_df_", outcome_k)
+      lookup <- raw2 %>%
+        dplyr::select(study, dplyr::all_of(c(J_col, df_col))) %>%
+        dplyr::distinct(study, .keep_all = TRUE)
+      ix <- match(as.character(pw$studlab), as.character(lookup$study))
+      J_here <- as.numeric(lookup[[J_col]][ix])
+      df_here <- as.numeric(lookup[[df_col]][ix])
+      if (any(!is.finite(J_here) | !is.finite(df_here) | df_here <= 1)) {
+        stop("Cannot compute Hedges g: missing pooled df/J in ", outcome_k)
+      }
+      if (any(!is.finite(pw$n1) | !is.finite(pw$n2) | pw$n1 <= 1 | pw$n2 <= 1)) {
+        stop("Cannot compute Hedges variance: invalid pairwise sample sizes")
+      }
+      pw$TE <- as.numeric(pw$TE) * J_here
+      # Approximate sampling variance of g. Unlike the main arm-based model,
+      # the pairwise netmeta analysis handles the network's multiarm geometry.
+      pw$seTE <- sqrt(J_here^2 * (1 / pw$n1 + 1 / pw$n2) +
+                        (pw$TE^2) / (2 * df_here))
+      if (any(!is.finite(pw$TE) | !is.finite(pw$seTE) | pw$seTE <= 0)) {
+        stop("Non-finite effect or non-positive SE; inspect retained arm data")
+      }
+      # A disconnected network is left as a failure, not silently reduced
+      # to its largest connected component.
+      net <- netmeta::netmeta(TE, seTE, treat1, treat2, studlab,
+        data = pw, sm = "SMD", common = FALSE, random = TRUE,
+        reference.group = ref_k, details.chkmultiarm = TRUE)
+      list(pairwise = pw, net = net, reference = ref_k)
+    }, error = function(e) e)
+
+    if (inherits(fit, "error")) {
+      msg <- paste("Network fit failed:", conditionMessage(fit))
+      warning(outcome_k, ": ", msg, call. = FALSE)
+      global_results[[k]] <- global_failure(outcome_k, msg)
+      split_results[[k]] <- local_failure(outcome_k, msg)
+      incon_objects[[outcome_k]]$error <- msg
+      next
+    }
+    incon_objects[[outcome_k]]$fit <- fit
+
+    dec <- tryCatch(netmeta::decomp.design(fit$net), error = function(e) e)
+    incon_objects[[outcome_k]]$decomp <- dec
+    global_results[[k]] <- tryCatch({
+      if (inherits(dec, "error")) stop(conditionMessage(dec))
+      # Keep the common-effect Q decomposition separately for audit.
+      if (is.data.frame(dec$Q.decomp)) {
+        decomp_results[[k]] <- tibble::as_tibble(dec$Q.decomp,
+          rownames = "component") %>% mutate(outcome = outcome_k, .before = 1)
+      }
+      tab <- dec$Q.inc.random
+      if (!is.data.frame(tab) || nrow(tab) != 1L ||
+          !all(c("Q", "df") %in% names(tab))) {
+        stop("Random-effects global test unavailable; inspect incon_objects")
+      }
+      pv <- as.numeric(tab[[p_column(tab)]])
+      estimable <- is.finite(tab$Q) & is.finite(tab$df) & tab$df > 0 & is.finite(pv)
+      tibble::tibble(outcome = outcome_k, model = "Random effects",
+        Q_between_designs = tab$Q, df_between_designs = tab$df,
+        p_global_inconsistency = ifelse(estimable, pv, NA_real_),
+        status = ifelse(estimable, "Estimated", "Not estimable"))
+    }, error = function(e) {
+      msg <- paste("Global test unavailable:", conditionMessage(e))
+      warning(outcome_k, ": ", msg, call. = FALSE)
+      global_failure(outcome_k, msg)
+    })
+
+    ns <- tryCatch(netmeta::netsplit(fit$net), error = function(e) e)
+    incon_objects[[outcome_k]]$netsplit <- ns
+    split_results[[k]] <- tryCatch({
+      if (inherits(ns, "error")) stop(conditionMessage(ns))
+      tab <- ns$compare.random
+      required <- c("comparison", "TE", "seTE", "lower", "upper", "z")
+      if (!is.data.frame(tab) || !nrow(tab) || !all(required %in% names(tab))) {
+        stop("Random-effects direct-indirect comparisons unavailable")
+      }
+      pv <- as.numeric(tab[[p_column(tab)]])
+      estimable <- is.finite(tab$TE) & is.finite(tab$seTE) & tab$seTE > 0 & is.finite(pv)
+      tibble::tibble(outcome = outcome_k, comparison = as.character(tab$comparison),
+        difference_direct_indirect = tab$TE, se_difference = tab$seTE,
+        lower = tab$lower, upper = tab$upper, z = tab$z,
+        pval = ifelse(estimable, pv, NA_real_),
+        status = ifelse(estimable, "Estimated", "Not estimable"))
+    }, error = function(e) {
+      msg <- paste("Local test unavailable:", conditionMessage(e))
+      warning(outcome_k, ": ", msg, call. = FALSE)
+      local_failure(outcome_k, msg)
+    })
+  }
+  global_incon_df <- dplyr::bind_rows(global_results)
+  split_incon_df <- dplyr::bind_rows(split_results)
+  incon_audit_df <- dplyr::bind_rows(audit_results)
+  global_decomp_df <- dplyr::bind_rows(decomp_results)
+
+  # Export immediately; later unrelated code cannot overwrite outcome labels.
+  incon_dir <- file.path(base_dir, "Inconsistency_checks")
+  dir.create(incon_dir, recursive = TRUE, showWarnings = FALSE)
+  readr::write_csv(global_incon_df, file.path(incon_dir, "global_inconsistency.csv"))
+  readr::write_csv(split_incon_df, file.path(incon_dir, "local_inconsistency.csv"))
+  readr::write_csv(incon_audit_df, file.path(incon_dir, "data_retention_audit.csv"))
+  readr::write_csv(global_decomp_df, file.path(incon_dir, "common_Q_decomposition.csv"))
+  saveRDS(incon_objects, file.path(incon_dir, "diagnostic_objects.rds"))
+  capture.output(sessionInfo(), file = file.path(incon_dir, "sessionInfo.txt"))
+  print(global_incon_df)
+  print(split_incon_df)
+  message("Diagnostics saved to: ", incon_dir)
+}
+
+#@@@@@@@@@
+# ------------------------------------------------------------
+# S8 / S9: diagnostics for the SAME main-analysis JAGS chains
+# Gelman-Rubin columns retained for comparison; Rhat_rank_split,
+# ESS_bulk and ESS_tail are computed with the posterior package.
+# ------------------------------------------------------------
+gel_raw <- mcmc_diag_list[["r_main"]]$gelman
+ess_raw <- mcmc_diag_list[["r_main"]]$ess
+rank_diag_raw <- mcmc_diag_list[["r_main"]]$rank_diag
+stopifnot(!is.null(rank_diag_raw), !anyDuplicated(rank_diag_raw$variable))
+
+rank_core <- rank_diag_raw %>%
+  dplyr::transmute(
+    parameter = as.character(variable),
+    Rhat_rank_split = as.numeric(Rhat_rank_split),
+    ESS_bulk = as.numeric(ESS_bulk),
+    ESS_tail = as.numeric(ESS_tail)
+  )
+
+rhat_df <- tibble::tibble(
+  parameter = rownames(gel_raw),
+  Rhat_point = as.numeric(gel_raw[, "Point est."]),
+  Rhat_upper = as.numeric(gel_raw[, "Upper C.I."])
+) %>%
+  dplyr::filter(grepl("^(d\\[|Prec\\[)", parameter)) %>%
+  dplyr::left_join(dplyr::select(rank_core, parameter, Rhat_rank_split), by = "parameter")
+
+ess_df <- tibble::tibble(
+  parameter = names(ess_raw),
+  ESS = as.numeric(ess_raw)
+) %>%
+  dplyr::filter(grepl("^(d\\[|Prec\\[)", parameter)) %>%
+  dplyr::left_join(dplyr::select(rank_core, parameter, ESS_bulk, ESS_tail), by = "parameter")
+
+# Reference-group d[1,k] is fixed at zero. Rank-based diagnostics return NA,
+# and the legacy coda ESS may return zero. Neither indicates failed MCMC.
+fixed_ref <- grepl("^d\\[1,", ess_df$parameter)
+ess_df$ESS[fixed_ref] <- NA_real_
+ess_df$ESS_bulk[fixed_ref] <- NA_real_
+ess_df$ESS_tail[fixed_ref] <- NA_real_
+
+missing_rank <- setdiff(rhat_df$parameter, rank_core$parameter)
+if (length(missing_rank)) stop(
+  "Rank-normalized R-hat is missing parameters: ", paste(missing_rank, collapse = ", ")
+)
+
+# Export full precision; Word report is assembled later in section 19.
+conv_dir <- file.path(base_dir, "Convergence_Diagnostics")
+dir.create(conv_dir, recursive = TRUE, showWarnings = FALSE)
+utils::write.csv(rhat_df, file.path(conv_dir, "Supplementary_Table_S8_Rhat_rank_normalized_split.csv"), row.names = FALSE, na = "")
+utils::write.csv(ess_df, file.path(conv_dir, "Supplementary_Table_S9_ESS_bulk_tail.csv"), row.names = FALSE, na = "")
+
+valid_rhat <- rhat_df$Rhat_rank_split[is.finite(rhat_df$Rhat_rank_split)]
+if (length(valid_rhat)) {
+  cat(sprintf("Main model: max rank-normalized split-Rhat = %.4f\n", max(valid_rhat)))
+  if (max(valid_rhat) >= 1.01)
+    warning("At least one rank-normalized split-Rhat >= 1.01; inspect chain traces.")
+}
+valid_bulk <- ess_df$ESS_bulk[is.finite(ess_df$ESS_bulk)]
+valid_tail <- ess_df$ESS_tail[is.finite(ess_df$ESS_tail)]
+if (length(valid_bulk)) cat(sprintf("Main model: min bulk-ESS = %.1f\n", min(valid_bulk)))
+if (length(valid_tail)) cat(sprintf("Main model: min tail-ESS = %.1f\n", min(valid_tail)))
+
+```
+
+# 先验敏感性分析专用结果导出
+
+以下输出只用于比较研究间协方差先验；原始Wishart主分析文件不会被覆盖。
+
+```{r prior_export, echo=TRUE}
+stopifnot(K == 3L, length(out_names) == 3L, abs(r_main - 0.5) < 1e-12)
+prior_dir <- file.path(base_dir, "Prior_Results")
+dir.create(prior_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Record the exact study/arm/outcome profile, so study exclusions cannot
+# silently change between the Wishart and four sensitivity models.
+audit_now <- data.frame(
+  outcome = out_names,
+  studies = n_distinct(raw2$study),
+  total_arms = nrow(raw2),
+  observed_arms = vapply(out_mean_cols, function(nm) sum(is.finite(raw2[[nm]])), integer(1)),
+  missing_arms = vapply(out_mean_cols, function(nm) sum(is.na(raw2[[nm]])), integer(1)),
+  stringsAsFactors = FALSE
+)
+stopifnot(n_distinct(raw2$study) == 32L, nrow(raw2) == 71L)
+stopifnot(identical(as.integer(audit_now$missing_arms), c(30L, 14L, 37L)))
+write.csv(audit_now, file.path(prior_dir, "data_audit.csv"), row.names = FALSE)
+
+model_info <- data.frame(
+  model = PRIOR_ID,
+  prior_SD = paste0("Half-normal(0, ", HN_SD, ")"),
+  prior_corr = paste0("LKJ(", LKJ_ETA, ")"),
+  hn_sd = HN_SD,
+  lkj_eta = LKJ_ETA,
+  r = r_main,
+  Nstudy = Nstudy,
+  Narm = nrow(raw2),
+  chains = chains,
+  adapt = adapt,
+  burnin = burnin,
+  iterations_per_chain = n.iter,
+  thin = thin,
+  stringsAsFactors = FALSE
+)
+write.csv(model_info, file.path(prior_dir, "model_settings.csv"), row.names = FALSE)
+
+# d[t,k]: relative effect vs the reference (CON) from the exact source model.
+treat_effects <- dplyr::bind_rows(lapply(seq_len(K), function(k) {
+  dplyr::bind_rows(lapply(seq_len(Ntreat), function(t) {
+    values <- d_post_main[, t, k]
+    data.frame(model = PRIOR_ID, outcome = out_names[k],
+      treatment = trt_names[t], reference = refTrtName,
+      mean = mean(values), lower95 = unname(quantile(values, 0.025)),
+      upper95 = unname(quantile(values, 0.975)),
+      prob_positive = mean(values > 0), stringsAsFactors = FALSE)
+  }))
+}))
+write.csv(treat_effects, file.path(prior_dir, "treatment_effects.csv"), row.names = FALSE)
+
+# Direct draw-wise heterogeneity SDs and the correlations of Omega.
+# Important: do not compute correlations from the mean covariance matrix.
+mat_main <- do.call(rbind, lapply(mcmc_draws, as.matrix))
+get_column <- function(param) {
+  if (!param %in% colnames(mat_main))
+    stop("Posterior variable missing: ", param)
+  as.numeric(mat_main[, param])
+}
+heterogeneity <- dplyr::bind_rows(lapply(seq_len(K), function(k) {
+  draws <- get_column(paste0("tau[", k, "]"))
+  data.frame(model = PRIOR_ID, outcome = out_names[k],
+    tau_mean = mean(draws), tau_lower95 = unname(quantile(draws, 0.025)),
+    tau_upper95 = unname(quantile(draws, 0.975)), stringsAsFactors = FALSE)
+}))
+write.csv(heterogeneity, file.path(prior_dir, "heterogeneity_tau.csv"), row.names = FALSE)
+
+pairs <- list(c(1L, 2L), c(1L, 3L), c(2L, 3L))
+correlations <- dplyr::bind_rows(lapply(pairs, function(pair) {
+  draws <- get_column(paste0("Omega[", pair[1], ",", pair[2], "]"))
+  data.frame(model = PRIOR_ID, outcome_1 = out_names[pair[1]],
+    outcome_2 = out_names[pair[2]], corr_mean = mean(draws),
+    corr_lower95 = unname(quantile(draws, 0.025)),
+    corr_upper95 = unname(quantile(draws, 0.975)), stringsAsFactors = FALSE)
+}))
+write.csv(correlations, file.path(prior_dir, "between_study_correlations.csv"), row.names = FALSE)
+
+# Posterior::Rhat is the maximum of rank-normalized split and folded split Rhat.
+# Fixed d[reference,k] equals zero and should NOT enter convergence minima.
+conv_all <- as.data.frame(mcmc_diag_list[["r_main"]]$rank_diag)
+conv_all <- conv_all |>
+  dplyr::mutate(parameter = as.character(variable),
+         Rhat = as.numeric(Rhat_rank_split),
+         bulk_ESS = as.numeric(ESS_bulk), tail_ESS = as.numeric(ESS_tail)) |>
+  dplyr::select(parameter, Rhat, bulk_ESS, tail_ESS)
+conv_use <- conv_all |>
+  dplyr::filter(grepl("^(d\\[|tau\\[|Omega\\[|Prec\\[)", parameter)) |>
+  dplyr::filter(!grepl(paste0("^d\\[", refTrtIdx, ","), parameter))
+stopifnot(any(grepl("^tau\\[", conv_use$parameter)))
+write.csv(conv_use, file.path(prior_dir, "convergence_all.csv"), row.names = FALSE)
+finite_rhat <- conv_use$Rhat[is.finite(conv_use$Rhat)]
+finite_bulk <- conv_use$bulk_ESS[is.finite(conv_use$bulk_ESS)]
+finite_tail <- conv_use$tail_ESS[is.finite(conv_use$tail_ESS)]
+if (!length(finite_rhat) || !length(finite_bulk) || !length(finite_tail))
+  stop("No valid Rhat/ESS diagnostics; inspect MCMC chains")
+convergence_summary <- data.frame(model = PRIOR_ID,
+  max_Rhat = max(finite_rhat), min_bulk_ESS = min(finite_bulk),
+  min_tail_ESS = min(finite_tail),
+  Rhat_warning = max(finite_rhat) >= 1.01, stringsAsFactors = FALSE)
+write.csv(convergence_summary, file.path(prior_dir, "convergence_summary.csv"), row.names = FALSE)
+
+# Keep the corrected MCDA names: equal, lower_CF, higher_CF, uncertain.
+mcda_prior <- dplyr::bind_rows(mcda_main) |>
+  dplyr::mutate(model = PRIOR_ID, .before = 1)
+write.csv(mcda_prior, file.path(prior_dir, "MCDA_all_weight_schemes.csv"), row.names = FALSE)
+write.csv(pairwise_contrasts_main_df,
+          file.path(prior_dir, "pairwise_contrasts.csv"), row.names = FALSE)
+write.csv(dic_main_df,
+          file.path(prior_dir, "DIC_original_model_reporting.csv"), row.names = FALSE)
+saveRDS(mcmc_draws, file.path(prior_dir, "posterior_draws_main_r05.rds"))
+
+# A simple publication-ready plot: posterior means and CrIs vs CON.
+effects_plot <- treat_effects |>
+  dplyr::filter(treatment != refTrtName) |>
+  ggplot2::ggplot(ggplot2::aes(x = mean, y = treatment)) +
+  ggplot2::geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  ggplot2::geom_segment(ggplot2::aes(x = lower95, xend = upper95,
+                                y = treatment, yend = treatment)) +
+  ggplot2::geom_point(size = 2) +
+  ggplot2::facet_wrap(~outcome, ncol = 3) +
+  ggplot2::labs(title = paste0(PRIOR_ID, ": treatment effects vs CON"),
+       x = "Posterior mean and 95% CrI", y = "Intervention") +
+  ggplot2::theme_bw(base_size = 12)
+ggplot2::ggsave(file.path(prior_dir, "forest_effects.png"), effects_plot,
+         width = 11, height = 4.5, dpi = 300)
+
+# Standalone Word report, without changing your original paper report.
+report_prior <- officer::read_docx()
+report_prior <- officer::body_add_par(report_prior, paste0(PRIOR_ID, " — prior sensitivity"),
+                       style = "heading 1")
+report_prior <- officer::body_add_par(report_prior,
+   paste0("Prior: half-normal SD = ", HN_SD, "; LKJ eta = ", LKJ_ETA,
+          "; within-study r = ", r_main, "; studies = ", Nstudy,
+          "; arms = ", nrow(raw2)))
+report_prior <- officer::body_add_par(report_prior, "Treatment effects vs CON", style = "heading 2")
+ft1 <- flextable::autofit(flextable::flextable(treat_effects))
+report_prior <- flextable::body_add_flextable(report_prior, ft1)
+report_prior <- officer::body_add_par(report_prior, "Between-study SDs", style = "heading 2")
+report_prior <- flextable::body_add_flextable(report_prior,
+                          flextable::autofit(flextable::flextable(heterogeneity)))
+report_prior <- officer::body_add_par(report_prior, "Between-study correlations", style = "heading 2")
+report_prior <- flextable::body_add_flextable(report_prior,
+                          flextable::autofit(flextable::flextable(correlations)))
+report_prior <- officer::body_add_par(report_prior, "MCMC convergence", style = "heading 2")
+report_prior <- flextable::body_add_flextable(report_prior,
+                          flextable::autofit(flextable::flextable(convergence_summary)))
+report_prior <- officer::body_add_par(report_prior,
+  "These results are for prior sensitivity analysis. DIC from the original latent-arm formulation may be unavailable (NA); do not compare it with a different marginal-likelihood DIC.")
+print(report_prior, target = file.path(prior_dir, "Prior_Sensitivity_Report.docx"))
+cat("\nPrior sensitivity files saved to: ", prior_dir, "\n")
+```
