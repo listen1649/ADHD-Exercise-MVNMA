@@ -1,27 +1,56 @@
 # Exercise interventions and executive function in children and adolescents with ADHD
 
-## Scope and status
+## Overview
 
-This archive contains the supplied arm-level analysis dataset and the available R/R Markdown scripts for the multivariate network meta-analysis (MV-NMA), multi-criteria decision analysis (MCDA), inconsistency assessment, prior sensitivity, age meta-regression, and non-CIE leave-one-study-out (LOSO) analysis. It is an archive of available materials, not a fully execution-validated reproduction of every result in the manuscript. No models were refitted when assembling this archive. The supplied META.txt and historical DIC CSV are preserved byte-for-byte. The scripts have been adapted only to remove personal computer paths and use relative input/output paths (the optional historical CIE run path is blank). The UME script has been given an English filename. Statistical specifications have not been changed.
+This repository accompanies a Bayesian multivariate network meta-analysis (MV-NMA) of exercise interventions for executive function in children and adolescents with attention-deficit/hyperactivity disorder (ADHD). The analysis includes 32 randomized controlled trials and 71 study arms across three executive-function domains: inhibitory control (IC), working memory (WM), and cognitive flexibility (CF).
 
-## Data and execution
+The repository contains arm-level analysis data, R/JAGS scripts, and reference results for the main analysis, multi-criteria decision analysis (MCDA), network inconsistency assessment, prior sensitivity analyses, meta-regression, and leave-one-study-out (LOSO) analyses of studies without a CIE arm.
 
-Extract the archive into a writable directory and set that directory as the RStudio working directory. Install R, JAGS 4.x and the R packages specified in the respective scripts. R 4.4.1 is reported in the manuscript; exact historical package versions and RNG states are not supplied. Some scripts install missing packages. New seed manifests and session information are written by the relevant scripts. Historical outputs need not match a newly seeded run bit-for-bit. The output root is `outputs/`.
+## Data
 
-- `META.txt`: tab-delimited, 71 rows (32 study IDs), 11 columns. `study` is the original analysis identifier; `treat` is the treatment node (CON, AE, CIE, MCT or SBE). For each domain (WM, IC, CF), `mean_`, `sd_` and `n_` denote the post-intervention arm mean as coded for analysis, SD and sample size. Empty fields denote unavailable outcomes. No individual participant records are included. Higher coded means are intended to favor better performance; see the data audit below.
-- `MVNMA_20261130.Rmd`: main analysis and related secondary analyses. Run the main model and subsequent relevant chunks in order. The nine-covariate meta-regression chunk requires an augmented META.txt with the covariates listed in the code; the supplied outcome-only file does not contain them. Do not silently substitute zeros. 
-- `M1_HN05_LKJ1.Rmd` to `M4_HN10_LKJ2.Rmd`: four alternative-prior models. Run each separately before running `PriorSensitivity_Compare.Rmd`.
-- `Wishart_reference_from_Report7.csv`: reference-model estimates transcribed from the historical MVNMA_MCDA_Report(7), rather than newly estimated; supplied to support the prior-comparison script.
-- `UME_Analysis_DICfixed.R`: Bayesian inconsistency assessment; inspect its output and optional historical main-model report dependency.
-- `Age_MVNMA_metareg.R`: age meta-regression. Requires the original `Age_covariate_review.csv` with `study` and `cov_Age` columns, or an augmented META.txt with the age column. The original age table is not included; do not infer missing ages.
-- `NonCIE_LOSO_OneClick.R`: refits the full model and 22 non-CIE omission scenarios at r=0.5; also generates publication exports. The optional previous CIE output directory is left blank.
-- `NonCIE_LOSO_Publication.R`: regenerates publication tables/figures from the non-CIE LOSO output CSVs; does not fit models. Specify `input_dir` if automatic folder detection fails.
-- `DIC_raw_numeric_all_r_values_posthoc.csv`: historical DIC results for the three assumed correlations; not a new output from this archive.
+`META.txt` is a tab-delimited dataset containing 71 study arms and 132 observed arm-level outcomes (IC: 57; WM: 41; CF: 34).
 
-The standalone scripts for CIE-containing study omissions, simultaneous three-study exclusion and MCDA utility differences are not separately included in this archive. The original covariate inputs and full historical output files are not included. Consult the supplementary methods and tables for their reported specifications and results.
+| Variable | Description |
+| --- | --- |
+| `study` | Study identifier |
+| `treat` | Intervention node |
+| `mean_WM`, `mean_IC`, `mean_CF` | Post-intervention means as coded for analysis |
+| `sd_WM`, `sd_IC`, `sd_CF` | Post-intervention standard deviations |
+| `n_WM`, `n_IC`, `n_CF` | Outcome-specific sample sizes |
 
-## Static data audit and unresolved checks
+Empty fields represent unavailable outcome data. The dataset contains aggregate data only.
 
-The supplied file has 32 studies, 71 arms (CON 26, AE 10, CIE 10, MCT 13, SBE 12), 132 complete observed arm-outcome triplets (IC 57, WM 41, CF 34), and no duplicate study-treatment keys. Study counts by domain: IC 26, WM 18, CF 15. All reported SDs are positive. All 132 outcome records match the latest Supplementary Table S2a on absolute post-intervention mean and SD after matching study aliases. Four sample-size fields for Sun 2024 differ: SBE IC and WM n=11 in META.txt versus 16 in S2a; CON IC and WM n=15 versus 18. The maximum available outcome sample size per arm sums to 1548 in META.txt and 1556 in S2a. Neither is necessarily the total randomized sample of 1593. Liu 2025 Posner invalid-trial reaction times are positive in META.txt, although lower reaction time ordinarily denotes better performance. These issues require author verification before public release; the archive retains the supplied original values, not corrected or newly fitted values.
+Intervention nodes: cognitively integrated exercise (CIE), multicomponent training (MCT), skill-based exercise (SBE), aerobic exercise (AE), and control conditions (CON).
 
-The archive is provided for author review prior to deposit. No license or repository identifier has been assigned. No claim is made that every manuscript result has been independently reproduced.
+## Analysis files
+
+| File | Analysis |
+| --- | --- |
+| `MVNMA_20261130.Rmd` | Main MV-NMA, MCDA and secondary analyses |
+| `UME_Analysis_DICfixed.R` | Unrelated mean effects (UME) model and inconsistency assessment |
+| `M1_HN05_LKJ1.Rmd` | Half-normal (0.5) and LKJ (1) priors |
+| `M2_HN10_LKJ1.Rmd` | Half-normal (1.0) and LKJ (1) priors |
+| `M3_HN05_LKJ2.Rmd` | Half-normal (0.5) and LKJ (2) priors |
+| `M4_HN10_LKJ2.Rmd` | Half-normal (1.0) and LKJ (2) priors |
+| `PriorSensitivity_Compare.Rmd` | Comparison of reference and alternative prior models |
+| `Age_MVNMA_metareg.R` | Age meta-regression |
+| `NonCIE_LOSO_OneClick.R` | Full-model fit and 22 non-CIE study omission scenarios |
+| `NonCIE_LOSO_Publication.R` | Tables and figures from non-CIE LOSO results |
+| `DIC_raw_numeric_all_r_values_posthoc.csv` | DIC results for the three assumed within-study correlations |
+| `Wishart_reference_from_Report7.csv` | Reference estimates from the original Wishart-prior model report |
+| `SHA256SUMS.txt` | File checksums |
+
+## Software and execution
+
+The manuscript reports R version 4.4.1. Install R, JAGS 4.x, and the R packages specified in each script. Set the repository directory as the working directory in RStudio. Input paths are relative to this directory; analysis outputs are written to `outputs/`.
+
+1. Run the main model and relevant analysis sections in `MVNMA_20261130.Rmd`.
+2. Run `UME_Analysis_DICfixed.R` for the Bayesian inconsistency assessment.
+3. Run the four alternative-prior R Markdown files, followed by `PriorSensitivity_Compare.Rmd`.
+4. Run `NonCIE_LOSO_OneClick.R` for non-CIE LOSO analysis. `NonCIE_LOSO_Publication.R` uses the generated CSV files to produce tables and figures without refitting the models.
+
+The meta-regression sections require study-level covariate inputs. The main R Markdown file requires its nine specified covariate columns; the age script requires `Age_covariate_review.csv` or an augmented dataset containing `cov_Age`. These covariate inputs, standalone CIE-study omission and three-study exclusion scripts, and the separate MCDA utility-difference calculation are not included in this repository. Their methods and results are reported in the manuscript and supplementary materials. The relevant scripts export software information and random seed records for new runs.
+
+## Data provenance
+
+`META.txt` retains the analysis dataset without numerical changes. For Sun 2024, the SBE and CON sample sizes for IC and WM are 11 and 15 in `META.txt`, respectively, and 16 and 18 in Supplementary Table S2a. For Liu 2025, the reaction-time means are recorded with positive signs in `META.txt`, whereas lower reaction times represent better performance. These discrepancies remain unresolved in the deposited data.
