@@ -50,7 +50,3 @@ The manuscript reports R version 4.4.1. Install R, JAGS 4.x, and the R packages 
 4. Run `NonCIE_LOSO_OneClick.R` for non-CIE LOSO analysis. `NonCIE_LOSO_Publication.R` uses the generated CSV files to produce tables and figures without refitting the models.
 
 The meta-regression sections require study-level covariate inputs. The main R Markdown file requires its nine specified covariate columns; the age script requires `Age_covariate_review.csv` or an augmented dataset containing `cov_Age`. These covariate inputs, standalone CIE-study omission and three-study exclusion scripts, and the separate MCDA utility-difference calculation are not included in this repository. Their methods and results are reported in the manuscript and supplementary materials. The relevant scripts export software information and random seed records for new runs.
-
-## Data provenance
-
-`META.txt` retains the analysis dataset without numerical changes. For Sun 2024, the SBE and CON sample sizes for IC and WM are 11 and 15 in `META.txt`, respectively, and 16 and 18 in Supplementary Table S2a. For Liu 2025, the reaction-time means are recorded with positive signs in `META.txt`, whereas lower reaction times represent better performance. These discrepancies remain unresolved in the deposited data.
